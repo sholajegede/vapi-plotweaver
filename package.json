@@ -1,0 +1,84 @@
+{
+  "name": "vapi-plotweaver",
+  "version": "0.1.0",
+  "description": "Plotweaver speech-to-text and text-to-speech for Vapi assistants, through Vapi's custom transcriber and custom voice, for Yoruba, Hausa, Igbo, Nigerian Pidgin, Nigerian English and more African languages",
+  "license": "Apache-2.0",
+  "author": "Shola Jegede",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "dist/index.cjs",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "vapi-plotweaver": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sholajegede/vapi-plotweaver.git"
+  },
+  "homepage": "https://github.com/sholajegede/vapi-plotweaver#readme",
+  "bugs": "https://github.com/sholajegede/vapi-plotweaver/issues",
+  "keywords": [
+    "vapi",
+    "voice-ai",
+    "custom-transcriber",
+    "custom-voice",
+    "speech-to-text",
+    "text-to-speech",
+    "african-languages",
+    "yoruba",
+    "hausa",
+    "igbo",
+    "pidgin",
+    "plotweaver"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "start": "node dist/cli.js",
+    "dev": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "smoke": "tsx examples/smoke-test.ts",
+    "create-assistant": "tsx examples/create-assistant.ts",
+    "prepublishOnly": "npm run typecheck && npm run lint && npm test && npm run build"
+  },
+  "dependencies": {
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.8",
+    "@types/ws": "^8.18.2",
+    "dotenv": "^18.0.10",
+    "eslint": "^10.17.0",
+    "prettier": "^3.10.3",
+    "tsup": "^9.0.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.75.0",
+    "vitest": "^5.1.2"
+  }
+}
