@@ -90,3 +90,12 @@ describe('voice endpoint', () => {
     expect(await resp.json()).toEqual({ status: 'ok' });
   });
 });
+
+describe('voice endpoint against an unreachable Plotweaver', () => {
+  it('retries once, then answers 502', async () => {
+    await fake.stop();
+    const resp = await post('/voice', request('hi', 16_000));
+    expect(resp.status).toBe(502);
+    fake = await new FakePlotweaver().start();
+  });
+});

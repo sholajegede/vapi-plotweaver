@@ -41,20 +41,29 @@ export async function* synthesize(
 ): AsyncGenerator<Buffer> {
   const streams = NIGERIAN_LANGUAGES.has(opts.language);
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const resp = await fetch(`${opts.baseUrl}${streams ? '/speech/stream' : '/speech'}`, {
-    method: 'POST',
-    headers: { 'X-API-Key': opts.apiKey, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      text,
-      language: opts.language,
-      normalize: opts.normalize,
-      ...(opts.voice ? { voice_id: opts.voice } : {}),
-      ...(opts.model ? { model: opts.model } : {}),
-      ...(opts.mode && streams ? { mode: opts.mode } : {}),
-      ...(opts.fast && !streams ? { fast: true } : {}),
-    }),
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
+  const request = () =>
+    fetch(`${opts.baseUrl}${streams ? '/speech/stream' : '/speech'}`, {
+      method: 'POST',
+      headers: { 'X-API-Key': opts.apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        language: opts.language,
+        normalize: opts.normalize,
+        ...(opts.voice ? { voice_id: opts.voice } : {}),
+        ...(opts.model ? { model: opts.model } : {}),
+        ...(opts.mode && streams ? { mode: opts.mode } : {}),
+        ...(opts.fast && !streams ? { fast: true } : {}),
+      }),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  let resp: Response;
+  try {
+    resp = await request();
+  } catch (e) {
+    // A connection that drops before Plotweaver answers has billed nothing; try it once more.
+    if (signal?.aborted || timeout.aborted || !isNetworkError(e)) throw e;
+    resp = await request();
+  }
   await raiseForStatus(resp);
 
   if (!streams) {
@@ -75,6 +84,17 @@ export async function* synthesize(
   }
   const tail = resampler.flush();
   if (tail.length) yield tail;
+}
+
+function isNetworkError(e: unknown): boolean {
+  return e instanceof TypeError && e.message === 'fetch failed';
+}
+
+/** `fetch failed` hides the reason in `cause`; surface it. */
+export function describeError(e: unknown): string {
+  const error = e as Error & { cause?: { code?: string; message?: string } };
+  const cause = error.cause?.code ?? error.cause?.message;
+  return cause ? `${error.message}: ${cause}` : error.message;
 }
 
 async function readBody(req: IncomingMessage): Promise<string> {
@@ -144,7 +164,7 @@ export async function handleVoiceRequest(
       }
       return reply(res, 502, e.message);
     }
-    logger.error(`voice: speech failed (${(e as Error).message})`);
+    logger.error(`voice: speech failed (${describeError(e)})`);
     reply(res, 502, 'speech failed');
   }
 }
