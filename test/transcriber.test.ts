@@ -51,6 +51,12 @@ function stereo(seconds: number, caller = 1_000, assistant = -1_000, rate = RATE
   return buf;
 }
 
+function mono(seconds: number, value = 1_000, rate = RATE): Buffer {
+  const buf = Buffer.alloc(Math.floor(seconds * rate) * 2);
+  for (let i = 0; i < buf.length / 2; i++) buf.writeInt16LE(value, i * 2);
+  return buf;
+}
+
 async function speak(vapi: VapiCall, audio: Buffer, chunk = 1_234): Promise<void> {
   for (let at = 0; at < audio.length; at += chunk) {
     vapi.socket.send(audio.subarray(at, at + chunk));
@@ -82,24 +88,65 @@ afterEach(async () => {
 });
 
 describe('transcriber endpoint', () => {
-  it('sends only the caller channel, in 40 ms frames', async () => {
+  it('transcribes caller and assistant channels on separate streams, in 40 ms frames', async () => {
     const vapi = await call();
     await speak(vapi, stereo(1));
-    await until(() => Buffer.concat(fake.connections[0]?.frames ?? []).length >= 24 * FRAME);
-    const { frames, key, query } = fake.connections[0]!;
-    expect(frames.every((f) => f.length === FRAME)).toBe(true);
-    expect(samples(frames)).toEqual(new Set([1_000]));
-    expect(key).toBe('pw-key');
-    expect(query).toEqual({
-      sample_rate: '16000',
-      encoding: 'pcm_s16le',
-      endpoint_ms: '700',
-      format: 'smart',
-    });
+    await until(
+      () =>
+        fake.connections.length === 2 &&
+        fake.connections.every((c) => Buffer.concat(c.frames).length >= 24 * FRAME),
+    );
+    const heard = fake.connections.map((c) => [...samples(c.frames)]).sort();
+    expect(heard).toEqual([[-1_000], [1_000]]);
+    for (const { frames, key, query } of fake.connections) {
+      expect(frames.every((f) => f.length === FRAME)).toBe(true);
+      expect(key).toBe('pw-key');
+      expect(query).toEqual({
+        sample_rate: '16000',
+        encoding: 'pcm_s16le',
+        endpoint_ms: '700',
+        format: 'smart',
+      });
+    }
     vapi.socket.close();
   });
 
-  it('turns Plotweaver partials and finals into Vapi transcripts', async () => {
+  it('labels each transcript with the channel it came from', async () => {
+    const final = (text: string) => [
+      { afterAudio: 5 * FRAME, send: [{ event: 'final', text, start_s: 0, end_s: 0.2 }] },
+    ];
+    fake.scripts.push(final('Sannu.'), final('Sannu.'));
+    const vapi = await call();
+    await speak(vapi, stereo(0.4));
+    await until(() => vapi.replies.length >= 2);
+    expect(vapi.replies.map((r) => r.channel).sort()).toEqual(['assistant', 'customer']);
+    vapi.socket.close();
+  });
+
+  it('sends finals only by default, closing each sentence', async () => {
+    fake.scripts.push([
+      { afterAudio: 5 * FRAME, send: [{ event: 'partial', text: 'I no sabi' }] },
+      {
+        afterAudio: 10 * FRAME,
+        send: [{ event: 'final', text: 'I no sabi speak Hausa', start_s: 0, end_s: 0.4 }],
+      },
+    ]);
+    const vapi = await call('', { channels: 1 });
+    await speak(vapi, mono(0.6));
+    await until(() => vapi.replies.length >= 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(vapi.replies).toEqual([
+      {
+        type: 'transcriber-response',
+        transcription: 'I no sabi speak Hausa.',
+        channel: 'customer',
+        transcriptType: 'final',
+      },
+    ]);
+    vapi.socket.close();
+  });
+
+  it('turns Plotweaver partials and finals into Vapi transcripts when asked', async () => {
     fake.scripts.push([
       { afterAudio: 5 * FRAME, send: [{ event: 'partial', text: 'Sannu' }] },
       {
@@ -107,8 +154,11 @@ describe('transcriber endpoint', () => {
         send: [{ event: 'final', text: 'Sannu, barka da zuwa.', start_s: 0, end_s: 0.4 }],
       },
     ]);
-    const vapi = await call('?language=ha&domain=medical&endpoint_ms=600', { sampleRate: 8_000 });
-    await speak(vapi, stereo(1, 1_000, -1_000, 8_000));
+    const vapi = await call('?language=ha&domain=medical&endpoint_ms=600&partials=true', {
+      sampleRate: 8_000,
+      channels: 1,
+    });
+    await speak(vapi, mono(1, 1_000, 8_000));
     await until(() => vapi.replies.length >= 2);
     expect(vapi.replies).toEqual([
       {
@@ -134,7 +184,7 @@ describe('transcriber endpoint', () => {
   });
 
   it('sends keyterms from the URL as a configure message', async () => {
-    const vapi = await call('?keyterms=Coartem,Lonart%7Clo%20nat');
+    const vapi = await call('?keyterms=Coartem,Lonart%7Clo%20nat', { channels: 1 });
     await until(() => (fake.connections[0]?.messages.length ?? 0) > 0);
     expect(fake.connections[0]?.messages[0]).toEqual({
       event: 'configure',
@@ -149,12 +199,11 @@ describe('transcriber endpoint', () => {
       { afterAudio: 5 * FRAME, send: [{ event: 'final', text: 'one', start_s: 0, end_s: 0.2 }] },
       { afterAudio: 10 * FRAME, send: [{ event: 'error', status: 502, detail: 'upstream' }] },
     ]);
-    const vapi = await call();
-    await speak(vapi, stereo(0.4));
+    const vapi = await call('', { channels: 1 });
+    await speak(vapi, mono(0.4));
     await until(() => fake.connections.length === 2 && fake.connections[1]!.frames.length > 0);
-    const replayed = Buffer.concat(fake.connections[1]!.frames).length;
-    expect(replayed).toBe(5 * FRAME);
-    await speak(vapi, stereo(0.2));
+    expect(Buffer.concat(fake.connections[1]!.frames).length).toBe(5 * FRAME);
+    await speak(vapi, mono(0.2));
     await until(() => Buffer.concat(fake.connections[1]!.frames).length >= 10 * FRAME);
     vapi.socket.close();
   });
@@ -163,8 +212,8 @@ describe('transcriber endpoint', () => {
     fake.scripts.push([
       { afterAudio: FRAME, send: [{ event: 'error', status: 401, detail: 'bad key' }] },
     ]);
-    const vapi = await call();
-    await speak(vapi, stereo(0.2));
+    const vapi = await call('', { channels: 1 });
+    await speak(vapi, mono(0.2));
     expect(await vapi.closed).toBe(1011);
     expect(fake.connections).toHaveLength(1);
   });
@@ -172,22 +221,24 @@ describe('transcriber endpoint', () => {
   it('waits and retries when Plotweaver is at capacity', async () => {
     fake.wsStatus = 429;
     fake.retryAfter = '0.2';
-    const vapi = await call();
+    const vapi = await call('', { channels: 1 });
     setTimeout(() => (fake.wsStatus = 200), 100);
-    await speak(vapi, stereo(0.2));
+    await speak(vapi, mono(0.2));
     await until(() => fake.connections.length === 1);
     await until(() => Buffer.concat(fake.connections[0]!.frames).length >= 5 * FRAME);
     vapi.socket.close();
   });
 
-  it('ends the Plotweaver stream when the call hangs up', async () => {
+  it('ends both Plotweaver streams when the call hangs up', async () => {
     const vapi = await call();
     await speak(vapi, stereo(0.2));
-    await until(() => (fake.connections[0]?.frames.length ?? 0) > 0);
+    await until(
+      () => fake.connections.length === 2 && fake.connections.every((c) => c.frames.length > 0),
+    );
     vapi.socket.close();
-    await until(() => fake.connections[0]!.messages.some((m) => m.event === 'end'));
+    await until(() => fake.connections.every((c) => c.messages.some((m) => m.event === 'end')));
     await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(fake.connections).toHaveLength(1);
+    expect(fake.connections).toHaveLength(2);
   });
 
   it('refuses callers without the secret, and bad options, before the upgrade', async () => {
@@ -199,9 +250,9 @@ describe('transcriber endpoint', () => {
         socket.once('error', () => undefined);
       });
     expect(await status(`${bridge.ws}/transcriber`, {})).toBe(401);
-    expect(
-      await status(`${bridge.ws}/transcriber?language=sw`, { Authorization: `Bearer ${SECRET}` }),
-    ).toBe(400);
-    expect(await status(`${bridge.ws}/elsewhere`, { Authorization: `Bearer ${SECRET}` })).toBe(404);
+    const auth = { Authorization: `Bearer ${SECRET}` };
+    expect(await status(`${bridge.ws}/transcriber?language=sw`, auth)).toBe(400);
+    expect(await status(`${bridge.ws}/transcriber?partials=maybe`, auth)).toBe(400);
+    expect(await status(`${bridge.ws}/elsewhere`, auth)).toBe(404);
   });
 });

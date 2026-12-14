@@ -30,6 +30,12 @@ export interface TranscriberOptions {
   format: STTFormat;
   /** Words the caller may say, such as product, brand or place names. */
   keyterms: Keyterm[];
+  /**
+   * Also send Plotweaver's interim text. Off by default: Vapi treats every transcript as the
+   * caller still talking, and interim text arrives until the final does, which cancels the
+   * reply Vapi has started. Vapi's own voice detection still lets the caller interrupt.
+   */
+  partials: boolean;
   apiKey: string;
   baseUrl: string;
 }
@@ -44,28 +50,41 @@ interface StartMessage {
 
 type Outcome = 'reconnect' | 'done';
 
+type Speaker = 'customer' | 'assistant';
+
 /**
  * Serve one Vapi custom-transcriber connection.
  *
  * Vapi sends a `start` message, then interleaved stereo PCM: channel 0 is the caller, channel 1
- * the assistant. Only the caller is sent to Plotweaver, so the assistant never transcribes its
- * own voice, and each call uses one Plotweaver stream.
+ * the assistant. Each channel gets its own Plotweaver stream and its transcripts go back labelled
+ * with it. Vapi needs both: the caller's to answer, and the assistant's to record what the
+ * assistant actually said, which is how the conversation history is built.
  */
 export function handleTranscriber(vapi: WebSocket, opts: TranscriberOptions, logger: Logger): void {
-  let session: CallerSession | undefined;
+  let sessions: ChannelSession[] | undefined;
+  let warnedEarlyAudio = false;
 
   vapi.on('message', (data: RawData, isBinary: boolean) => {
     if (isBinary) {
-      session?.write(toBuffer(data));
+      if (sessions) {
+        const chunk = toBuffer(data);
+        for (const session of sessions) session.write(chunk);
+      } else if (!warnedEarlyAudio) {
+        warnedEarlyAudio = true;
+        logger.warn('transcriber: Vapi sent audio before its start message; ignoring it');
+      }
       return;
     }
     let message: StartMessage | undefined;
     try {
       message = JSON.parse(data.toString()) as StartMessage;
     } catch {
-      return;
+      return logger.warn('transcriber: Vapi sent a text message that is not JSON');
     }
-    if (message?.type !== 'start' || session) return;
+    if (message?.type !== 'start') {
+      return logger.info(`transcriber: ignoring Vapi message ${String(message?.type)}`);
+    }
+    if (sessions) return;
     const sampleRate = Number(message.sampleRate ?? 16_000);
     const channels = Number(message.channels ?? 2);
     if (message.encoding && message.encoding !== 'linear16') {
@@ -74,11 +93,28 @@ export function handleTranscriber(vapi: WebSocket, opts: TranscriberOptions, log
     if (!(sampleRate >= 8_000 && sampleRate <= 48_000) || !(channels >= 1 && channels <= 8)) {
       return vapi.close(1003, 'unsupported audio format');
     }
-    session = new CallerSession(vapi, opts, logger, sampleRate, channels);
-    void session.run();
+    logger.info(`transcriber: call started (${sampleRate} Hz, ${channels} channels)`);
+    const speakers: Speaker[] = channels >= 2 ? ['customer', 'assistant'] : ['customer'];
+    sessions = speakers.map(
+      (speaker, index) =>
+        new ChannelSession(vapi, opts, logger, sampleRate, channels, index, speaker),
+    );
+    for (const session of sessions) void session.run();
   });
-  vapi.once('close', () => session?.stop());
+  vapi.once('close', (code) => {
+    logger.info(`transcriber: call ended (${code})`);
+    for (const session of sessions ?? []) session.stop();
+  });
   vapi.on('error', (e) => logger.warn(`transcriber: Vapi socket error (${e.message})`));
+}
+
+/**
+ * A Plotweaver final is a finished sentence, but Pidgin and verbatim text often has no closing
+ * mark. Vapi replies soon after a transcript that ends in punctuation and waits longer for one
+ * that doesn't, so close it.
+ */
+function endSentence(text: string): string {
+  return /[.!?…]["'”’)]?$/.test(text) ? text : `${text}.`;
 }
 
 function toBuffer(data: RawData): Buffer {
@@ -87,8 +123,10 @@ function toBuffer(data: RawData): Buffer {
   return Buffer.from(data);
 }
 
-class CallerSession {
+class ChannelSession {
   readonly #vapi: WebSocket;
+  readonly #speaker: Speaker;
+  readonly #tag: string;
   readonly #opts: TranscriberOptions;
   readonly #logger: Logger;
   readonly #sampleRate: number;
@@ -106,12 +144,16 @@ class CallerSession {
     logger: Logger,
     sampleRate: number,
     channels: number,
+    index: number,
+    speaker: Speaker,
   ) {
     this.#vapi = vapi;
+    this.#speaker = speaker;
+    this.#tag = `transcriber (${speaker})`;
     this.#opts = opts;
     this.#logger = logger;
     this.#sampleRate = sampleRate;
-    this.#splitter = new ChannelSplitter(channels, 0);
+    this.#splitter = new ChannelSplitter(channels, index);
     this.#framer = new Framer(Math.round(sampleRate * FRAME_SECONDS) * 2);
   }
 
@@ -143,6 +185,7 @@ class CallerSession {
       const openedAt = Date.now();
       try {
         this.#ws = await this.#open();
+        this.#logger.info(`${this.#tag}: connected to Plotweaver`);
       } catch (e) {
         if (!this.#live) return;
         const error = e as Error;
@@ -150,7 +193,7 @@ class CallerSession {
           return this.#fail(error.message);
         }
         if (++failures >= MAX_FAILED_CONNECTS) return this.#fail(error.message);
-        this.#logger.warn(`transcriber: ${error.message}, retrying`);
+        this.#logger.warn(`${this.#tag}: ${error.message}, retrying`);
         if (error instanceof PlotweaverError && error.status === 429) {
           await waitRetryAfter(error.retryAfter, this.#stopped.signal);
         } else {
@@ -172,7 +215,7 @@ class CallerSession {
   }
 
   #fail(reason: string): void {
-    this.#logger.error(`transcriber: ${reason}`);
+    this.#logger.error(`${this.#tag}: ${reason}`);
     if (this.#vapi.readyState === WebSocket.OPEN) this.#vapi.close(1011, reason.slice(0, 120));
   }
 
@@ -243,18 +286,21 @@ class CallerSession {
           return;
         }
         const kind = event.event;
-        if (kind === 'partial' || kind === 'final') {
+        if (kind === 'partial' && o.partials && this.#speaker === 'customer') {
           const text = typeof event.text === 'string' ? event.text.trim() : '';
-          if (text) this.#send(text, kind === 'final' ? 'final' : 'partial');
-          if (kind === 'final') this.#forgetUntil(event.end_s);
+          if (text) this.#send(text, 'partial');
+        } else if (kind === 'final') {
+          const text = typeof event.text === 'string' ? event.text.trim() : '';
+          if (text) this.#send(endSentence(text), 'final');
+          this.#forgetUntil(event.end_s);
         } else if (kind === 'error') {
           const status = Number(event.status ?? 0);
           const detail = String(event.detail ?? 'stream error');
           if (RECONNECT_STATUS.has(status)) {
-            this.#logger.info(`transcriber: Plotweaver stream ended (${status}), reconnecting`);
+            this.#logger.info(`${this.#tag}: Plotweaver stream ended (${status}), reconnecting`);
             next = 'reconnect';
           } else if (status === 429) {
-            this.#logger.warn('transcriber: Plotweaver is at capacity, waiting to reconnect');
+            this.#logger.warn(`${this.#tag}: Plotweaver is at capacity, waiting to reconnect`);
             waiting = waitRetryAfter(
               retryAfterSeconds(event.retry_after_s as number | undefined),
               this.#stopped.signal,
@@ -280,7 +326,7 @@ class CallerSession {
       JSON.stringify({
         type: 'transcriber-response',
         transcription,
-        channel: 'customer',
+        channel: this.#speaker,
         transcriptType,
       }),
     );

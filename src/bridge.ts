@@ -71,6 +71,7 @@ function transcriberOptions(base: TranscriberOptions, query: URLSearchParams): T
   const keyterms = query.get('keyterms');
   return {
     ...base,
+    partials: flag(query.get('partials'), base.partials),
     language,
     endpointMs,
     format: format as STTFormat,
@@ -102,6 +103,11 @@ function voiceOptions(base: Partial<VoiceOptions>, query: URLSearchParams): Voic
   };
 }
 
+/** Header names only, never values, so a refusal can be debugged without leaking secrets. */
+function headerNames(req: IncomingMessage): string {
+  return Object.keys(req.headers).sort().join(', ');
+}
+
 function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
   socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 }
@@ -118,6 +124,7 @@ export function createBridge(options: BridgeOptions): Bridge {
     endpointMs: 700,
     format: 'smart',
     keyterms: [],
+    partials: false,
     ...options.transcriber,
     apiKey,
     baseUrl,
@@ -137,6 +144,7 @@ export function createBridge(options: BridgeOptions): Bridge {
       return;
     }
     if (!isAuthorized(req.headers, options.secret)) {
+      logger.warn(`voice: refused a request without the secret (headers: ${headerNames(req)})`);
       res.writeHead(401, { 'Content-Type': 'application/json' }).end('{"error":"unauthorized"}');
       return;
     }
@@ -159,6 +167,9 @@ export function createBridge(options: BridgeOptions): Bridge {
     const url = new URL(req.url ?? '/', 'http://bridge');
     if (url.pathname !== transcriberPath) return false;
     if (!isAuthorized(req.headers, options.secret)) {
+      logger.warn(
+        `transcriber: refused a connection without the secret (headers: ${headerNames(req)})`,
+      );
       rejectUpgrade(socket, 401, 'Unauthorized');
       return true;
     }
@@ -170,6 +181,7 @@ export function createBridge(options: BridgeOptions): Bridge {
       rejectUpgrade(socket, 400, 'Bad Request');
       return true;
     }
+    logger.info('transcriber: Vapi connected');
     wss.handleUpgrade(req, socket, head, (ws) => handleTranscriber(ws, transcriber, logger));
     return true;
   };
