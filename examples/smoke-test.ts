@@ -50,8 +50,14 @@ await new Promise((resolve, reject) => {
 });
 const finals: string[] = [];
 vapi.on('message', (data) => {
-  const reply = JSON.parse(data.toString()) as { transcription: string; transcriptType: string };
-  if (reply.transcriptType === 'final') finals.push(reply.transcription);
+  const reply = JSON.parse(data.toString()) as {
+    transcription: string;
+    transcriptType: string;
+    channel: string;
+  };
+  if (reply.transcriptType === 'final' && reply.channel === 'customer') {
+    finals.push(reply.transcription);
+  }
 });
 vapi.send(
   JSON.stringify({

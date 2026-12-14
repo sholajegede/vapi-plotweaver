@@ -12,7 +12,7 @@ asking how you can help. Keep each reply to one or two short sentences. Write Ha
 hooked letters (ɓ, ɗ, ƙ), because the voice reads exactly what you write. You can say whether a
 medicine is usually in stock and repeat what the label says, but never suggest a dose of your
 own: for anything about dosing, side effects or children, tell the caller to speak to the
-pharmacist.`;
+pharmacist.`.replace(/\s*\n\s*/g, ' ');
 
 const { VAPI_API_KEY, VAPI_SECRET, BRIDGE_URL, VAPI_CREDENTIAL_ID } = process.env;
 if (!VAPI_API_KEY || !VAPI_SECRET || !BRIDGE_URL?.startsWith('https://')) {
@@ -52,7 +52,8 @@ const assistant = await vapi<{ id: string }>('/assistant', {
     provider: 'custom-transcriber',
     server: {
       url: `${bridge.replace(/^https:/, 'wss:')}/transcriber?domain=medical&endpoint_ms=600`,
-      credentialId,
+      // Vapi doesn't send the custom credential when it opens this WebSocket, so send the secret as a header.
+      headers: { Authorization: `Bearer ${VAPI_SECRET}` },
     },
   },
   voice: {
